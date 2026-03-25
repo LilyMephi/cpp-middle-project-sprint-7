@@ -10,10 +10,6 @@
 #include <iostream>
 #include <string_view>
 
-// send message about good connection
-// std::string response = "HTTP/1.1 200 Connection established\r\n\r\n";
-// co_await boost::asio::async_write(client_socket, boost::asio::buffer(response), use_awaitable);
-
 using boost::asio::async_read_until;
 using boost::asio::awaitable;
 using boost::asio::buffer;
@@ -32,7 +28,7 @@ constexpr std::string_view delimiter = "\r\n\r\n";
 awaitable<void> forward(tcp::socket &from, tcp::socket &to, size_t &content_length) {
     try {
         size_t remaining = content_length;
-        std::vector<char> chunk(4096);  // fixed buffer, not resized
+        std::vector<char> chunk(BUFFER_SIZE);
 
         std::cout << "Forwarding " << content_length << " bytes\n";
 
@@ -45,20 +41,28 @@ awaitable<void> forward(tcp::socket &from, tcp::socket &to, size_t &content_leng
                 content_length = -1;
                 break;
             }
+            std::cout <<  "remaining " << remaining <<  " bytes_read " << bytes_read << std::endl;
 
-            std::cout.write(chunk.data(), bytes_read);
 
-            size_t offset = 0;
-            while (offset < bytes_read) {
-                size_t bytes_written = co_await to.async_write_some(
-                    boost::asio::buffer(chunk.data() + offset, bytes_read - offset), use_awaitable);
-                offset += bytes_written;
-            }
+            co_await boost::asio::async_write(to, 
+                boost::asio::buffer(chunk.data(), bytes_read), use_awaitable);
+            // size_t offset = 0;
+            // while (offset < bytes_read) {
+            //     size_t bytes_written = co_await to.async_write_some(
+            //         boost::asio::buffer(chunk.data() + offset, bytes_read - offset), use_awaitable);
+
+            //     if (bytes_written == 0) break; // client close
+            //     offset += bytes_written;
+            // }
+
+            // if (offset == 0) break;
 
             remaining -= bytes_read;
+            std::cout <<  "remaining " << remaining <<  " bytes_read " << bytes_read << std::endl;
+
         }
 
-        content_length = 0;
+        content_length = remaining == 0 ? 0 : -1;
         co_return;
     } catch (boost::system::system_error &e) {
         std::cerr << "Forward error: " << e.what() << std::endl;
@@ -87,12 +91,13 @@ awaitable<void> session(io_context &io_ctx, tcp::socket client_socket) {
 
         // pars host and port
         request_data.resize(length);
-        auto [host, port] = findHostPort(request_data);
+        auto [host, port_] = findHostPort(request_data);
 
-        if (host.empty() || port.empty()) {
-            std::cerr << "Invalid host/port: '" << host << "' : '" << port << "'" << std::endl;
+        if (host.empty()) {
+            std::cerr << "Invalid host/port: '" << host << "' : '" << port_ << "'" << std::endl;
             co_return;
         }
+        std::string port = port_.empty()? "80" : port_;
 
         // connect to server
         tcp::socket server_socket(io_ctx);
@@ -105,15 +110,18 @@ awaitable<void> session(io_context &io_ctx, tcp::socket client_socket) {
         co_await boost::asio::async_write(server_socket, boost::asio::buffer(request_data), use_awaitable);
 
         // recive headers from server
-        std::string body_data;
-        body_data.reserve(BUFFER_SIZE);
-        size_t body_len =
-            co_await async_read_until(server_socket, boost::asio::dynamic_buffer(body_data), delimiter, use_awaitable);
+        std::string headers_data;
+        headers_data.reserve(BUFFER_SIZE);
+        size_t headers_len =
+            co_await async_read_until(server_socket, boost::asio::dynamic_buffer(headers_data), delimiter, use_awaitable);
+            
+        std::string tail = headers_data.substr(headers_len);        // Хвост после delimiter
+
 
         // parse content length
-        body_data.resize(body_len);
-        std::cout << "body_ data: " << body_data << std::endl;
-        auto content_length = findContentLength(body_data);
+        headers_data.resize(headers_len);
+        std::cout << "body_data: " << headers_data << std::endl;
+        auto content_length = findContentLength(headers_data);
         if (content_length.has_value()) {
             std::cout << "Content-Length: " << content_length.value() << std::endl;
         } else {
@@ -123,12 +131,20 @@ awaitable<void> session(io_context &io_ctx, tcp::socket client_socket) {
         size_t cont_len = content_length.value();
 
         // read data from server and send client
-        std::string forward_buffer;
-        co_await boost::asio::async_write(client_socket, boost::asio::buffer(body_data), use_awaitable);
+
+        co_await boost::asio::async_write(client_socket, boost::asio::dynamic_buffer(headers_data), use_awaitable);
         
-        //wait until forwarding complite
-        co_await forward(server_socket, client_socket, cont_len);
-        co_await forward_all(client_socket, server_socket);
+        // if we read tail excedently
+        if (!tail.empty()) {
+            co_await boost::asio::async_write(client_socket, boost::asio::dynamic_buffer(tail), use_awaitable);
+        }else{
+            //wait until forwarding complite
+            co_await forward(server_socket, client_socket, cont_len);
+            if(cont_len == -1){
+                throw std::runtime_error("Error: can't send  data fron server to client");
+            }
+        }
+
 
         client_socket.close();
         server_socket.close();
